@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+set -e
+
+# Load configuration from env file if present
+CONFIG_FILE="/etc/telegram-bot-api/telegram-bot-api.env"
+if [ -f "$CONFIG_FILE" ]; then
+    # shellcheck disable=SC1090
+    set -a
+    source "$CONFIG_FILE"
+    set +a
+fi
+
+HTTP_HOST="${TELEGRAM_HTTP_HOST:-127.0.0.1}"
+HTTP_PORT="${TELEGRAM_HTTP_PORT:-8081}"
+STAT_PORT="${TELEGRAM_STAT_PORT:-8082}"
+DATA_DIR="${TELEGRAM_DIR:-/var/lib/telegram-bot-api}"
+TEMP_DIR="${TELEGRAM_TEMP_DIR:-/tmp/telegram-bot-api}"
+RUN_MODE="${RUN_MODE:-auto}"
+DOCKER_IMG="${DOCKER_IMAGE:-aiogram/telegram-bot-api:latest}"
+MAX_FILE_SIZE="${MAX_FILE_SIZE:-${TELEGRAM_MAX_FILE_SIZE:-2000M}}"
+MAX_UPLOAD_SIZE="${MAX_UPLOAD_SIZE:-${TELEGRAM_MAX_UPLOAD_SIZE:-2000M}}"
+
+mkdir -p "$DATA_DIR" "$TEMP_DIR"
+cd "$DATA_DIR" || true
+
+echo "[telegram-bot-api-server] Checking configuration..."
+echo "[telegram-bot-api-server] HTTP Bind:       ${HTTP_HOST}:${HTTP_PORT}"
+echo "[telegram-bot-api-server] Data Dir:        $DATA_DIR"
+echo "[telegram-bot-api-server] Run Mode:        $RUN_MODE"
+echo "[telegram-bot-api-server] Max Upload Size: $MAX_UPLOAD_SIZE (2000MB)"
+
+cleanup() {
+    echo "[telegram-bot-api-server] Received stop signal, cleaning up processes..."
+    if command -v docker >/dev/null 2>&1; then
+        docker stop -t 2 telegram-bot-api 2>/dev/null || true
+    fi
+    exit 0
+}
+trap cleanup SIGTERM SIGINT SIGHUP
+
+# Check if native telegram-bot-api binary is available
+HAS_BINARY=0
+if command -v telegram-bot-api >/dev/null 2>&1; then
+    HAS_BINARY=1
+fi
+
+# Check if Docker daemon is available
+HAS_DOCKER=0
+if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    HAS_DOCKER=1
+fi
+
+# Check if Telegram API credentials are configured
+HAS_CREDS=0
+if [ -n "$TELEGRAM_API_ID" ] && [ -n "$TELEGRAM_API_HASH" ]; then
+    HAS_CREDS=1
+fi
+
+# Determine execution mode
+TARGET_MODE=""
+if [ "$RUN_MODE" = "binary" ]; then
+    TARGET_MODE="binary"
+elif [ "$RUN_MODE" = "docker" ]; then
+    TARGET_MODE="docker"
+elif [ "$RUN_MODE" = "proxy" ]; then
+    TARGET_MODE="proxy"
+else
+    # 'auto' mode: prefer native binary, then Docker, then Python proxy
+    if [ "$HAS_BINARY" -eq 1 ] && [ "$HAS_CREDS" -eq 1 ]; then
+        TARGET_MODE="binary"
+    elif [ "$HAS_DOCKER" -eq 1 ] && [ "$HAS_CREDS" -eq 1 ]; then
+        TARGET_MODE="docker"
+    else
+        TARGET_MODE="proxy"
+    fi
+fi
+
+echo "[telegram-bot-api-server] Execution mode: $TARGET_MODE"
+
+if [ "$TARGET_MODE" = "binary" ]; then
+    LOCAL_FLAG=""
+    if [ "${TELEGRAM_LOCAL:-1}" = "1" ]; then
+        LOCAL_FLAG="--local"
+    fi
+    echo "[telegram-bot-api-server] Starting native telegram-bot-api binary..."
+    exec telegram-bot-api \
+        --api-id="${TELEGRAM_API_ID}" \
+        --api-hash="${TELEGRAM_API_HASH}" \
+        --http-ip-address="${HTTP_HOST}" \
+        --http-port="${HTTP_PORT}" \
+        --http-stat-ip-address="${HTTP_HOST}" \
+        --http-stat-port="${STAT_PORT}" \
+        --dir="${DATA_DIR}" \
+        --temp-dir="${TEMP_DIR}" \
+        ${LOCAL_FLAG}
+
+elif [ "$TARGET_MODE" = "docker" ]; then
+    echo "[telegram-bot-api-server] Starting TDLib Telegram Bot API Server via Docker ($DOCKER_IMG)..."
+    docker rm -f telegram-bot-api 2>/dev/null || true
+    # Run telegram-bot-api directly as root so it has full access to mounted local directories
+    exec docker run --rm --name telegram-bot-api \
+        -p "${HTTP_HOST}:${HTTP_PORT}:${HTTP_PORT}" \
+        -p "${HTTP_HOST}:${STAT_PORT}:${STAT_PORT}" \
+        -v "${DATA_DIR}:/var/lib/telegram-bot-api" \
+        -v "${TEMP_DIR}:/tmp/telegram-bot-api" \
+        -v /tmp:/tmp \
+        -e TELEGRAM_API_ID="${TELEGRAM_API_ID}" \
+        -e TELEGRAM_API_HASH="${TELEGRAM_API_HASH}" \
+        --entrypoint telegram-bot-api \
+        "$DOCKER_IMG" \
+        --local \
+        --dir="/var/lib/telegram-bot-api" \
+        --temp-dir="/tmp/telegram-bot-api" \
+        --http-ip-address="0.0.0.0" \
+        --http-port="${HTTP_PORT}" \
+        --http-stat-ip-address="0.0.0.0" \
+        --http-stat-port="${STAT_PORT}" \
+        --api-id="${TELEGRAM_API_ID}" \
+        --api-hash="${TELEGRAM_API_HASH}"
+
+else
+    echo "[telegram-bot-api-server] Starting Local Proxy Server on ${HTTP_HOST}:${HTTP_PORT}..."
+    export TELEGRAM_HTTP_HOST="$HTTP_HOST"
+    export TELEGRAM_HTTP_PORT="$HTTP_PORT"
+    export MAX_UPLOAD_SIZE="$MAX_UPLOAD_SIZE"
+    export MAX_FILE_SIZE="$MAX_FILE_SIZE"
+    export TELEGRAM_MAX_FILE_SIZE="$MAX_FILE_SIZE"
+    export TELEGRAM_DIR="$DATA_DIR"
+    export TELEGRAM_TEMP_DIR="$TEMP_DIR"
+
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    PROXY_SCRIPT="/usr/local/bin/telegram_bot_proxy.py"
+    if [ ! -f "$PROXY_SCRIPT" ] && [ -f "${SCRIPT_DIR}/telegram_bot_proxy.py" ]; then
+        PROXY_SCRIPT="${SCRIPT_DIR}/telegram_bot_proxy.py"
+    fi
+
+    chmod +x "$PROXY_SCRIPT" 2>/dev/null || true
+    exec python3 "$PROXY_SCRIPT"
+fi

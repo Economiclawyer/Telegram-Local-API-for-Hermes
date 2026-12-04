@@ -1,0 +1,25 @@
+[Unit]
+Description=Telegram Local Bot API Server
+Documentation=https://core.telegram.org/bots/api#using-a-local-bot-api-server
+After=network.target network-online.target docker.service
+Wants=network-online.target docker.service
+
+[Service]
+Type=simple
+User=root
+StateDirectory=telegram-bot-api
+WorkingDirectory=/var/lib/telegram-bot-api
+EnvironmentFile=-/etc/telegram-bot-api/telegram-bot-api.env
+ExecStart=/usr/local/bin/telegram-bot-api-server
+ExecStop=-/usr/bin/docker stop -t 3 telegram-bot-api
+Restart=always
+RestartSec=3s
+LimitNOFILE=65536
+LimitFSIZE=infinity
+LimitDATA=infinity
+LimitAS=infinity
+KillMode=mixed
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target
